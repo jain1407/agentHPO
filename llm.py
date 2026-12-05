@@ -1,6 +1,6 @@
 import os, sys, json, hashlib, pathlib, random, urllib.request, urllib.error
 
-PROVIDER = os.environ.get("LLM_PROVIDER", "ollama")          # ollama | anthropic | mock
+PROVIDER = os.environ.get("LLM_PROVIDER", "ollama")          # ollama | anthropic | gemini | mock
 MODEL = os.environ.get("LLM_MODEL", "llama3.1:8b")
 OLLAMA_URL = "http://localhost:11434/api/chat"
 NUM_CTX = int(os.environ.get("NUM_CTX", 16384))              # was 8192, full-mode history can get long
@@ -75,6 +75,28 @@ def _anthropic(prompt, system, json_mode, temperature, stop=None):
     return "".join(b.get("text", "") for b in out["content"])
 
 
+def _gemini(prompt, system, json_mode, temperature, stop=None):
+    # no seed option in this API, the disk cache is what makes reruns repeatable
+    key = os.environ["GEMINI_API_KEY"]
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent?key={key}"
+    body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": temperature}}
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+    if json_mode:
+        body["generationConfig"]["responseMimeType"] = "application/json"
+    if stop:
+        body["generationConfig"]["stopSequences"] = stop
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            out = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Gemini HTTP {e.code} | model={MODEL!r} | {e.read().decode()[:300]}") from None
+    return "".join(p.get("text", "") for p in out["candidates"][0]["content"]["parts"])
+
+
 def llm(prompt, system="", json_mode=False, temperature=1.0, seed=0, stop=None):
     """The ONLY function that talks to a model. Cached on disk."""
     key = [PROVIDER, MODEL, system, prompt, json_mode, temperature, seed]
@@ -90,6 +112,8 @@ def llm(prompt, system="", json_mode=False, temperature=1.0, seed=0, stop=None):
         text = _ollama(prompt, system, json_mode, temperature, seed, stop)
     elif PROVIDER == "anthropic":
         text = _anthropic(prompt, system, json_mode, temperature, stop)
+    elif PROVIDER == "gemini":
+        text = _gemini(prompt, system, json_mode, temperature, stop)
     else:
         raise ValueError(f"unknown provider {PROVIDER!r}")
 
