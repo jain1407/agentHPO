@@ -27,6 +27,8 @@ def run_tpe(seed, n):
         for name, s in SPACE.items():
             if s["type"] == "int":
                 cfg[name] = trial.suggest_int(name, s["low"], s["high"], log=s["log"])
+            elif s["type"] in ("cat", "ord"):
+                cfg[name] = trial.suggest_categorical(name, s["choices"])
             else:
                 cfg[name] = trial.suggest_float(name, s["low"], s["high"], log=s["log"])
         score = yield cfg

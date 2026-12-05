@@ -1,8 +1,12 @@
 import json, os, re
 from llm import llm
 from space import build_background, SPACE
+from task import TASK
 
-SYSTEM = ("You are an expert machine learning engineer tuning XGBoost "
+SYSTEM = ("You are an expert machine learning engineer tuning DistilBERT fine-tuning "
+          "hyperparameters. Reply with JSON only."
+          if TASK == "sst2" else
+          "You are an expert machine learning engineer tuning XGBoost "
           "hyperparameters. Reply with JSON only.")
 
 
@@ -19,7 +23,8 @@ def format_history(L, mode):
             lines.append("Training curves:\n" + rec["curves"])
         if mode == "full":
             lines.append("Analysis: " + rec["analysis"])
-        lines.append(f"Validation R^2: {rec['val_score']}")
+        label = "Validation accuracy" if TASK == "sst2" else "Validation R^2"
+        lines.append(f"{label}: {rec['val_score']}")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -48,8 +53,25 @@ def _avoid_note(avoid):
 def create_json(L, mode="full", seed=0, n_trials=10, attempt=0, avoid=None):
     t = len(L) + 1
     best = max((r["val_score"] for r in L), default=None)
-    best_line = f"Best validation R^2 so far: {best}." if best is not None else ""
-    prompt = f"""{build_background()}
+    if TASK == "sst2":
+        best_line = f"Best validation accuracy so far: {best}." if best is not None else ""
+        prompt = f"""{build_background()}
+## History of previous trials
+{format_history(L, mode)}
+
+## Your task
+This is trial {t} of {n_trials}. {best_line}
+Propose the next hyperparameters to maximize validation accuracy. Stay inside the
+ranges and try something different from earlier trials.{_avoid_note(avoid)}
+Reply with JSON only, in exactly this format (all 8 hyperparameters):
+{{"rationale": "Validation loss rose after epoch 1, so I reduce epochs and add dropout.",
+  "hyperparameters": {{"learning_rate": 3e-5, "epochs": 2, "dropout": 0.2,
+    "attention_dropout": 0.1, "seq_classif_dropout": 0.2, "batch_size": 32,
+    "activation": "gelu", "weight_decay": 0.01}}}}
+Use your own values, not these."""
+    else:
+        best_line = f"Best validation R^2 so far: {best}." if best is not None else ""
+        prompt = f"""{build_background()}
 ## History of previous trials
 {format_history(L, mode)}
 
@@ -101,7 +123,12 @@ def parse_final_answer(text):
     if isinstance(obj, dict):
         return obj.get("hyperparameters", obj)
     found = {}
-    for name in SPACE:
+    for name, s in SPACE.items():
+        if s["type"] == "cat":
+            m = re.search(rf"{name}[\"'`*\s]*[:=]\s*[\"']?([A-Za-z_]+)", text)
+            if m and m.group(1).lower() in [c.lower() for c in s["choices"]]:
+                found[name] = m.group(1)
+            continue
         m = re.search(rf"{name}[\"'`*\s]*[:=]\s*[\"']?(-?\d+\.?\d*(?:[eE][-+]?\d+)?)", text)
         if m:
             found[name] = float(m.group(1))
@@ -119,7 +146,9 @@ def _final_answer(text):
 
 def create_paper(L, mode="full", seed=0, n_trials=10, max_steps=4, attempt=0, avoid=None):
     t = len(L) + 1
-    objective = "Tuning the hyperparameters of an XGBoost regression model to maximize the validation R^2."
+    objective = ("Tuning the hyperparameters of a DistilBERT text classification model to maximize the validation accuracy."
+                 if TASK == "sst2" else
+                 "Tuning the hyperparameters of an XGBoost regression model to maximize the validation R^2.")
     head = A5_TEMPLATE.format(background=build_background() + _avoid_note(avoid), optim_goal=objective)
     scratch, thoughts = "", []          # thoughts = only what the model wrote, no tool output
     info = {"saw_history": False, "tool_calls": 0}
@@ -142,13 +171,13 @@ def create_paper(L, mode="full", seed=0, n_trials=10, max_steps=4, attempt=0, av
                 info["saw_history"] = len(L) > 0
             else:                                   # it kept calling the tool and never answered
                 obs = ("You already loaded the logs above. Do not load them again. "
-                       "Now give your 'Final Answer:' with all 9 hyperparameters as JSON.")
+                       f"Now give your 'Final Answer:' with all {len(SPACE)} hyperparameters as JSON.")
         else:
             obs = ("Use 'Action: LoadHistoricalTrainingLogs' to see past trials, "
-                   "or give your 'Final Answer:' with all 9 hyperparameters.")
+                   f"or give your 'Final Answer:' with all {len(SPACE)} hyperparameters.")
         scratch += text.rstrip() + f"\nObservation: {obs}\nThought:"
     # out of steps: force an answer
-    text = llm(head + scratch + " I must now give the Final Answer with all 9 hyperparameters.\nFinal Answer:",
+    text = llm(head + scratch + f" I must now give the Final Answer with all {len(SPACE)} hyperparameters.\nFinal Answer:",
                system="", json_mode=False, temperature=1.0,
                seed=base + 9, stop=["Observation:"])
     thoughts.append("Final Answer: " + text.strip())

@@ -2,10 +2,50 @@ import json, os, re, subprocess, sys
 from train import run_trial
 from space import clip_to_space
 from react import run_react
+from task import TASK
+
+
+def _format_curves_sst2(logs):
+    lines = [f"step {s}: train_loss={l}" for s, l in zip(logs["train_steps"], logs["train_loss"])]
+    lines += [f"epoch {e}: val_loss={vl}, val_accuracy={va}"
+              for e, vl, va in zip(logs["epoch"], logs["val_loss"], logs["val_accuracy"])]
+    return "\n".join(lines)
+
+
+def _summarize_rules_sst2(logs):
+    """Deterministic analysis of DistilBERT train/val curves."""
+    import math
+    tl, vl, va = logs["train_loss"], logs["val_loss"], logs["val_accuracy"]
+    parts = []
+
+    if any(math.isnan(x) for x in tl + vl) or va[-1] < 0.55:
+        parts.append("Divergence detected (NaN loss or accuracy near 50%, close to chance level): "
+                      "learning rate likely too high.")
+
+    if tl and vl:
+        gap = vl[-1] - tl[-1]
+        if gap > 0.15:
+            parts.append(f"Large train/val loss gap (final train loss {tl[-1]}, val loss {vl[-1]}): "
+                         "model fits training data much better than validation data.")
+        elif gap > 0.05:
+            parts.append(f"Moderate train/val loss gap (train {tl[-1]}, val {vl[-1]}).")
+        else:
+            parts.append(f"Small train/val loss gap (train {tl[-1]}, val {vl[-1]}): little overfitting.")
+
+    if len(vl) > 1 and vl[-1] > vl[0]:
+        parts.append(f"Validation loss rose over training (from {vl[0]} to {vl[-1]}): overfitting. "
+                     "Fewer epochs, lower learning rate, or more dropout may help.")
+    elif len(vl) > 1:
+        parts.append("Validation loss fell or stayed flat across training: no clear overfitting yet.")
+
+    parts.append(f"Final validation accuracy = {va[-1]}.")
+    return " ".join(parts)
 
 
 def format_curves(logs, step=3):
     """Compact text of the curves for an LLM prompt. Never includes test_score."""
+    if TASK == "sst2":
+        return _format_curves_sst2(logs)
     r, tr, va = logs["round"], logs["train_rmse"], logs["val_rmse"]
     idx = sorted(set(list(range(0, len(r), step)) + [len(r) - 1]))
     return "\n".join(f"round {r[i]}: train_rmse={tr[i]}, val_rmse={va[i]}" for i in idx)
@@ -13,6 +53,8 @@ def format_curves(logs, step=3):
 
 def summarize_rules(logs):
     """Deterministic analysis of the curves."""
+    if TASK == "sst2":
+        return _summarize_rules_sst2(logs)
     r, tr, va = logs["round"], logs["train_rmse"], logs["val_rmse"]
     n = len(va)
     best_i = va.index(min(va))
@@ -48,7 +90,8 @@ def execute(hps, seed=0, llm_fn=None):
     rule_text = summarize_rules(logs)
     analysis = rule_text
     if llm_fn is not None:
-        analysis = llm_fn("Summarize this XGBoost run in 2-3 sentences.\n"
+        model_name = "DistilBERT" if TASK == "sst2" else "XGBoost"
+        analysis = llm_fn(f"Summarize this {model_name} run in 2-3 sentences.\n"
                           f"Hyperparameters: {json.dumps(hps)}\n"
                           f"Curves:\n{format_curves(logs)}\nNotes: {rule_text}")
     return {"hps": hps, "val_score": logs["val_score"],
@@ -94,7 +137,8 @@ def execute_llm(hps, seed=0):
         if not os.path.exists("logs.json"):
             return "No logs yet. Run ExecutePythonFile first."
         logs = json.load(open("logs.json"))
-        return format_curves(logs) + f"\nFinal validation R^2 = {logs['val_score']}"
+        metric = "accuracy" if TASK == "sst2" else "R^2"
+        return format_curves(logs) + f"\nFinal validation {metric} = {logs['val_score']}"
 
     tools = {
         "LoadConfigs": ("Useful for when you need to loading the model training configs and read the content. The file contains the hyper-parameters that used to define the training details of the model.", load_configs),

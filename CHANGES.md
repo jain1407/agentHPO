@@ -4,6 +4,24 @@ Drop these files over the old ones. Your `llm_cache/` folder keeps working, so n
 Every change was tested end to end with `LLM_PROVIDER=mock` on a stand-in CSV.
 The Claude (anthropic) path has not been run against the live API yet.
 
+## TASK=sst2 added (Dec 5, second patch)
+
+Third task: SST-2 sentiment classification, DistilBERT, paper Table 2 search space (8 HPs:
+learning_rate, epochs, dropout, attention_dropout, seq_classif_dropout, batch_size (ordinal),
+activation (categorical), weight_decay). `clip_to_space`/`sample_random`/`build_background` and
+the Creator/Executor prompts are now per-task; california/housing_price are verified byte-identical
+to before (same `build_background()` text, same `llm_cache` hash hits, same `clip_to_space`/
+`sample_random` output for a given seed).
+
+**If you hit a segfault (exit code 139 / signal 11) running `TASK=sst2`:** this machine's XGBoost
+(via Homebrew `libomp`) and PyTorch each bring their own OpenMP runtime; sharing one process at
+`batch_size >= 64` crashes hard. Fixed in `train.py`'s `_run_trial_sst2` with
+`os.environ.setdefault("OMP_NUM_THREADS", "1")` before torch is imported. If you still see crashes
+on a different machine, try `OMP_NUM_THREADS=1 python run_agent.py ...` explicitly.
+
+Tested with `LLM_PROVIDER=mock SST2_TRAIN_N=200 SST2_VAL_N=100 python run_agent.py full 1 2`
+(small sample sizes keep it fast; defaults are 8000/2000). Not yet run against a live LLM.
+
 ## Why the first run (agent_full_seed1) looks flat
 
 - **6 of 10 trials were parse failures.** Those trials fell back to XGBoost defaults, so trials 1-6 all trained the same config (0.5559).

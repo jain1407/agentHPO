@@ -1,4 +1,4 @@
-import json, time
+import json, random, time
 import xgboost as xgb
 from sklearn.datasets import fetch_california_housing
 from sklearn.model_selection import train_test_split
@@ -44,8 +44,10 @@ def load_data(split_seed=0):
     return _DATA
 
 def run_trial(cfg, seed=0, log_every=10):
-    """Train one XGBoost model. Returns a dict of curves and scores.
+    """Train one model for the current TASK. Returns a dict of curves and scores.
     val_score is what optimizers see; test_score is for final reporting only."""
+    if TASK == "sst2":
+        return _run_trial_sst2(cfg, seed=seed)
     X_tr, y_tr, X_val, y_val, X_te, y_te = load_data()
     start = time.time()
     model = xgb.XGBRegressor(
@@ -80,6 +82,139 @@ def run_trial(cfg, seed=0, log_every=10):
     if X_te is not None:
         out["test_score"] = round(r2_score(y_te, model.predict(X_te)), 4)
     return out
+
+_SST2_DATA = None
+_SST2_SPLIT_SEED = 0          # fixed sample, independent of the trial's seed
+
+def _load_sst2_data():
+    global _SST2_DATA
+    if _SST2_DATA is None:
+        from datasets import load_dataset
+        ds = load_dataset("stanfordnlp/sst2")
+        train_n = int(os.environ.get("SST2_TRAIN_N", 8000))
+        val_n = int(os.environ.get("SST2_VAL_N", 2000))
+        train_full = ds["train"]
+        idx = list(range(len(train_full)))
+        random.Random(_SST2_SPLIT_SEED).shuffle(idx)
+        train_split = train_full.select(idx[:train_n])
+        val_split = train_full.select(idx[train_n:train_n + val_n])
+        test_split = ds["validation"]            # GLUE validation split (872) = our TEST set
+        _SST2_DATA = (train_split, val_split, test_split)
+    return _SST2_DATA
+
+
+def _sst2_device():
+    import torch
+    if torch.backends.mps.is_available():
+        return "mps"
+    if torch.cuda.is_available():
+        return "cuda"
+    return "cpu"
+
+
+def _sst2_loader(tokenizer, split, batch_size, shuffle, device):
+    import torch
+    from torch.utils.data import DataLoader
+
+    enc = tokenizer(list(split["sentence"]), truncation=True, max_length=64,
+                    padding="max_length", return_tensors="pt")
+    labels = torch.tensor(split["label"])
+
+    def collate(items):
+        idxs = torch.tensor(items)
+        return {"input_ids": enc["input_ids"][idxs].to(device),
+                "attention_mask": enc["attention_mask"][idxs].to(device),
+                "labels": labels[idxs].to(device)}
+
+    return DataLoader(range(len(split)), batch_size=batch_size, shuffle=shuffle, collate_fn=collate)
+
+
+def _run_trial_sst2(cfg, seed=0):
+    """Fine-tune DistilBERT on a fixed SST-2 sample. Returns curves + scores.
+    val_score is what optimizers see; test_score is for final reporting only."""
+    # XGBoost (imported above, always) and PyTorch each bring their own OpenMP
+    # runtime; sharing one process at batch_size >= 64 segfaults without this.
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    import random as _random
+    import numpy as np
+    import torch
+    from transformers import (AutoTokenizer, DistilBertConfig,
+                              DistilBertForSequenceClassification, get_scheduler)
+
+    train_split, val_split, test_split = _load_sst2_data()
+    start = time.time()
+
+    _random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    device = _sst2_device()
+    tokenizer = AutoTokenizer.from_pretrained("distilbert-base-uncased")
+    config = DistilBertConfig.from_pretrained(
+        "distilbert-base-uncased", num_labels=2,
+        dropout=float(cfg["dropout"]), attention_dropout=float(cfg["attention_dropout"]),
+        seq_classif_dropout=float(cfg["seq_classif_dropout"]), activation=cfg["activation"])
+    model = DistilBertForSequenceClassification.from_pretrained(
+        "distilbert-base-uncased", config=config).to(device)
+
+    batch_size = int(cfg["batch_size"])
+    epochs = int(cfg["epochs"])
+    train_loader = _sst2_loader(tokenizer, train_split, batch_size, True, device)
+    val_loader = _sst2_loader(tokenizer, val_split, batch_size, False, device)
+    test_loader = _sst2_loader(tokenizer, test_split, batch_size, False, device)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg["learning_rate"]),
+                                  weight_decay=float(cfg["weight_decay"]))
+    total_steps = epochs * len(train_loader)
+    scheduler = get_scheduler("linear", optimizer=optimizer, num_warmup_steps=0,
+                              num_training_steps=total_steps)
+    log_every = max(1, total_steps // 20)
+
+    train_steps, train_loss = [], []
+    epoch_log, val_loss_log, val_acc_log = [], [], []
+    step = 0
+    for epoch in range(1, epochs + 1):
+        model.train()
+        for batch in train_loader:
+            step += 1
+            out = model(**batch)
+            out.loss.backward()
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad()
+            if step % log_every == 0 or step == total_steps:
+                train_steps.append(step)
+                train_loss.append(round(out.loss.item(), 4))
+
+        model.eval()
+        loss_sum, correct, total = 0.0, 0, 0
+        with torch.no_grad():
+            for batch in val_loader:
+                out = model(**batch)
+                n = batch["labels"].size(0)
+                loss_sum += out.loss.item() * n
+                correct += (out.logits.argmax(-1) == batch["labels"]).sum().item()
+                total += n
+        epoch_log.append(epoch)
+        val_loss_log.append(round(loss_sum / total, 4))
+        val_acc_log.append(round(correct / total, 4))
+
+    model.eval()
+    correct, total = 0, 0
+    with torch.no_grad():
+        for batch in test_loader:
+            out = model(**batch)
+            correct += (out.logits.argmax(-1) == batch["labels"]).sum().item()
+            total += batch["labels"].size(0)
+    test_acc = round(correct / total, 4)
+
+    return {
+        "train_steps": train_steps, "train_loss": train_loss,
+        "epoch": epoch_log, "val_loss": val_loss_log, "val_accuracy": val_acc_log,
+        "val_score": val_acc_log[-1], "test_score": test_acc,
+        "total_time_s": round(time.time() - start, 2),
+    }
+
 
 if __name__ == "__main__":
     cfg = json.load(open("config.json"))

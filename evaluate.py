@@ -6,12 +6,13 @@ import json, glob, os
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy import stats
-from task import RESULTS
+from task import RESULTS, TASK
 
 MILESTONES = [1, 3, 5, 10]
 T = 10                                          # budget compared in the table/plot; longer runs are reported separately
 MODE_NAME = {"scores": "C: scores only", "curves": "D: + curves", "full": "E: full log",
              "random": "Random search", "tpe": "Optuna TPE"}
+METRIC = "accuracy" if TASK == "sst2" else "R^2"
 
 
 def load_all():
@@ -95,7 +96,7 @@ def table(hdr, rs):
     print()
 
 
-print("Best-so-far validation R^2, mean ± 95% CI over seeds")
+print(f"Best-so-far validation {METRIC}, mean ± 95% CI over seeds")
 table(["Method", "seeds"] + [f"val@{k}" for k in MILESTONES] + ["test of val-best@T"], rows)
 for line in long_runs:
     print("Reference (not in table):", line)
@@ -114,7 +115,7 @@ for m, v in plt_data.items():
     if not np.isnan(h).all():
         plt.fill_between(x, mu - h, mu + h, alpha=0.12)
 plt.xlabel("Trial")
-plt.ylabel("Best-so-far validation R²")
+plt.ylabel(f"Best-so-far validation {METRIC}")
 plt.legend(fontsize=7)
 plt.grid(alpha=0.3)
 plt.tight_layout()
