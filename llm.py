@@ -1,4 +1,4 @@
-import os, sys, json, hashlib, pathlib, random, urllib.request, urllib.error
+import os, sys, json, hashlib, pathlib, random, time, urllib.request, urllib.error
 
 PROVIDER = os.environ.get("LLM_PROVIDER", "ollama")          # ollama | anthropic | gemini | mock
 MODEL = os.environ.get("LLM_MODEL", "llama3.1:8b")
@@ -75,6 +75,9 @@ def _anthropic(prompt, system, json_mode, temperature, stop=None):
     return "".join(b.get("text", "") for b in out["content"])
 
 
+_RETRY_HTTP_CODES = {429, 500, 502, 503, 504}   # transient: rate limit / server overload
+
+
 def _gemini(prompt, system, json_mode, temperature, stop=None):
     # no seed option in this API, the disk cache is what makes reruns repeatable
     key = os.environ["GEMINI_API_KEY"]
@@ -87,14 +90,24 @@ def _gemini(prompt, system, json_mode, temperature, stop=None):
         body["generationConfig"]["responseMimeType"] = "application/json"
     if stop:
         body["generationConfig"]["stopSequences"] = stop
-    req = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=600) as r:
-            out = json.load(r)
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Gemini HTTP {e.code} | model={MODEL!r} | {e.read().decode()[:300]}") from None
-    return "".join(p.get("text", "") for p in out["candidates"][0]["content"]["parts"])
+    req_body = json.dumps(body).encode()
+
+    max_attempts = 6
+    for attempt in range(max_attempts):
+        try:
+            req = urllib.request.Request(url, data=req_body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=600) as r:
+                out = json.load(r)
+            return "".join(p.get("text", "") for p in out["candidates"][0]["content"]["parts"])
+        except urllib.error.HTTPError as e:
+            body_text = e.read().decode()[:300]
+            if e.code in _RETRY_HTTP_CODES and attempt < max_attempts - 1:
+                wait = min(60, 5 * (2 ** attempt))
+                print(f"Gemini HTTP {e.code} (attempt {attempt + 1}/{max_attempts}), "
+                     f"retrying in {wait}s: {body_text}", file=sys.stderr)
+                time.sleep(wait)
+                continue
+            raise RuntimeError(f"Gemini HTTP {e.code} | model={MODEL!r} | {body_text}") from None
 
 
 def llm(prompt, system="", json_mode=False, temperature=1.0, seed=0, stop=None):
